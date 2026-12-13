@@ -10,23 +10,52 @@ Enhanced Bitwarden userscript for qutebrowser, based on the official `qute-bitwa
 - Optional auto-fill when only one match exists.
 - TOTP support.
 
-## Dependencies
-- `bw` (Bitwarden CLI) — must be logged in (`bw login`)
-- `tldextract` (`pip install tldextract` or system package)
-- `keyutils` / `keyctl` (for session caching)
-- `rofi` or another dmenu-compatible tool
-- Optional: `pyperclip` for TOTP clipboard
-
 ## Installation
-Copy to your qutebrowser userscripts directory:
 
-```bash
-cp qute-bitwarden-enhanced ~/.local/share/qutebrowser/userscripts/
-# or ~/.config/qutebrowser/userscripts/
-chmod +x ~/.local/share/qutebrowser/userscripts/qute-bitwarden-enhanced
+### NixOS with Home Manager
+
+```nix
+# flake.nix
+inputs.qute-bitwarden-enhanced.url = "github:erickgonzalesdev/qute-bitwarden-enhanced";
 ```
 
-## Example keybindings (config.py)
+```nix
+imports = [ inputs.qute-bitwarden-enhanced.homeManagerModules.default ];
+
+programs.qute-bitwarden-enhanced.enable = true;
+```
+
+`home-manager switch` installs the userscript and the bindings below. The package supplies `bw`, `rofi`, `keyctl`, Python, `tldextract`, and `pyperclip`, so those do not need separate packages. Home Manager's qutebrowser program is turned on unless that option is already set. Set `programs.qute-bitwarden-enhanced.keyBindings = false` to skip the bindings.
+
+Log in once in a terminal:
+
+```bash
+bw login
+bw unlock
+```
+
+### Nix without Home Manager
+
+```bash
+nix profile install github:erickgonzalesdev/qute-bitwarden-enhanced
+mkdir -p ~/.config/qutebrowser/userscripts
+ln -sfn "$(command -v qute-bitwarden-enhanced)" ~/.config/qutebrowser/userscripts/qute-bitwarden-enhanced
+```
+
+Add the bindings below to `~/.config/qutebrowser/config.py`, then `bw login` and `bw unlock`.
+
+### Other Linux
+
+Install `bw` (and run `bw login`), `keyctl` (`keyutils`), `rofi` or another dmenu tool, and `tldextract` (`pip install tldextract`). `pyperclip` is optional and is used to copy TOTP codes.
+
+```bash
+cp qute-bitwarden-enhanced ~/.config/qutebrowser/userscripts/
+chmod +x ~/.config/qutebrowser/userscripts/qute-bitwarden-enhanced
+```
+
+## Keybindings
+
+Home Manager installs these. Other setups add them to `config.py`:
 
 ```python
 # Fill credentials
