@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: Chris Braun (cryzed) <cryzed@googlemail.com>
+# Enhanced version with jseval filling, add-uri, and create modes.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""
+Enhanced Bitwarden userscript for qutebrowser.
+
+Features:
+- Fill credentials via jseval (more reliable than fake-key on modern sites)
+- Optional fallback to fake-key
+- Add current page URL to an existing item's URIs
+- Create a new login item with the current URL
+- Session caching via keyctl
+- TOTP support
+- Auto-fill when only one match exists (optional)
+"""
+
+import argparse
+import enum
+import functools
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import urllib.parse
+
+import tldextract
+
+EPILOG = """
+Dependencies: tldextract, Bitwarden CLI (bw), keyctl (keyutils), optional pyperclip for TOTP.
+
+WARNING: Credentials may appear in qutebrowser's debug log when using fake-key.
+Prefer --jseval (default) which is safer in that regard.
+
+You must be logged into the Bitwarden CLI (`bw login`) before use.
+"""
+
+argument_parser = argparse.ArgumentParser(
+    description=__doc__,
+    epilog=EPILOG,
+    formatter_class=argparse.RawDescriptionHelpFormatter,
+)
+argument_parser.add_argument('url', nargs='?', default=os.getenv('QUTE_URL'))
+argument_parser.add_argument('--dmenu-invocation', '-d',
+                             default='rofi -dmenu -i -p Bitwarden',
+                             help='dmenu/rofi invocation for selection')
+argument_parser.add_argument('--password-prompt-invocation', '-p',
+                             default='rofi -dmenu -p "Master Password" -password -lines 0',
+                             help='Prompt for master password')
+argument_parser.add_argument('--no-insert-mode', '-n', dest='insert_mode',
+                             action='store_false', help="Don't enter insert mode after fill")
+argument_parser.add_argument('--totp', '-t', action='store_true',
+                             help="Also handle TOTP (copy or inject)")
+argument_parser.add_argument('--auto-lock', type=int, default=900,
+                             help='Seconds to keep session unlocked (0 = always ask)')
+argument_parser.add_argument('--io-encoding', '-i', default='UTF-8')
+argument_parser.add_argument('--jseval', action='store_true', default=True,
+                             help='Use jseval for form filling (default)')
+argument_parser.add_argument('--fake-key', action='store_true',
+                             help='Use fake-key instead of jseval')
+argument_parser.add_argument('--auto-fill-single', action='store_true',
+                             help='Auto-fill if exactly one matching item exists')
+
+mode = argument_parser.add_mutually_exclusive_group()
+mode.add_argument('--fill', action='store_true', default=True,
+                  help='Fill credentials (default)')
+mode.add_argument('--add-uri', action='store_true',
+                  help='Add current URL to an existing item')
+mode.add_argument('--create', action='store_true',
+                  help='Create a new login item with current URL')
+
+group = argument_parser.add_mutually_exclusive_group()
+group.add_argument('--username-only', '-e', action='store_true')
+group.add_argument('--password-only', '-w', action='store_true')
+group.add_argument('--totp-only', '-T', action='store_true')
+
+stderr = functools.partial(print, file=sys.stderr)
+
+
+class ExitCodes(enum.IntEnum):
+    SUCCESS = 0
+    FAILURE = 1
+    NO_PASS_CANDIDATES = 2
+
+
+def qute_command(command: str) -> None:
+    with open(os.environ['QUTE_FIFO'], 'w') as fifo:
+        fifo.write(command + '\n')
+        fifo.flush()
+
+
+def message(msg: str) -> None:
+    qute_command(f'message-info "{msg}"')
+
+
+def ask_password(password_prompt_invocation: str) -> str:
+    process = subprocess.run(
+        shlex.split(password_prompt_invocation),
+        text=True,
+        stdout=subprocess.PIPE,
+    )
+    if process.returncode > 0:
+        raise Exception('Could not unlock vault')
+    master_pass = process.stdout.strip()
+    return subprocess.check_output(
+        ['bw', 'unlock', '--raw', '--passwordenv', 'BW_MASTERPASS'],
+        env={**os.environ, 'BW_MASTERPASS': master_pass},
+        text=True,
+    ).strip()
+
+
+def get_session_key(auto_lock: int, password_prompt_invocation: str) -> str:
+    if auto_lock == 0:
+        subprocess.call(['keyctl', 'purge', 'user', 'bw_session'],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return ask_password(password_prompt_invocation)
+
+    process = subprocess.run(
+        ['keyctl', 'request', 'user', 'bw_session'],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    key_id = process.stdout.strip()
+    if process.returncode > 0 or not key_id:
+        session = ask_password(password_prompt_invocation)
+        if not session:
+            raise Exception('Could not unlock vault')
+        key_id = subprocess.check_output(
+            ['keyctl', 'add', 'user', 'bw_session', session, '@u'],
+            text=True,
+        ).strip()
+
+    if auto_lock > 0:
+        subprocess.call(['keyctl', 'timeout', key_id, str(auto_lock)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.check_output(
+        ['keyctl', 'pipe', key_id],
+        text=True,
+    ).strip()
+
+
+def bw(*args, session_key: str, encoding: str = 'UTF-8') -> str:
+    cmd = ['bw', *args, '--nointeraction', '--session', session_key]
+    process = subprocess.run(cmd, capture_output=True, text=True, encoding=encoding)
+    if process.returncode != 0:
+        err = process.stderr.strip()
+        if 'Vault is locked' in err:
+            raise Exception('Vault locked')
+        raise Exception(err or 'bw command failed')
+    return process.stdout
+
+
+def dmenu(items: list[str], invocation: str, encoding: str) -> str:
+    if not items:
+        return ''
+    process = subprocess.run(
+        shlex.split(invocation),
+        input='\n'.join(items).encode(encoding),
+        stdout=subprocess.PIPE,
+    )
+    return process.stdout.decode(encoding).strip()
+
+
+def get_domain_candidates(url: str) -> list[str]:
+    extracted = tldextract.extract(url)
+    candidates = []
+    for target in filter(None, [
+        extracted.fqdn,
+        getattr(extracted, 'top_domain_under_public_suffix', None) or extracted.registered_domain,
+        f"{extracted.subdomain}.{extracted.domain}" if extracted.subdomain else None,
+        extracted.domain,
+        extracted.ipv4,
+    ]):
+        if target and target not in candidates:
+            candidates.append(target)
+    return candidates
+
+
+def list_items_for_url(session_key: str, url: str, encoding: str) -> list[dict]:
+    domains = get_domain_candidates(url)
+    seen = set()
+    items = []
+    for domain in domains:
+        try:
+            raw = bw('list', 'items', '--url', domain, session_key=session_key, encoding=encoding)
+            found = json.loads(raw or '[]')
+            for item in found:
+                if item.get('id') not in seen and item.get('type') == 1:
+                    seen.add(item['id'])
+                    items.append(item)
+        except Exception as e:
+            stderr(f"Error listing for {domain}: {e}")
+    return items
+
+
+def format_item(item: dict) -> str:
+    name = item.get('name', '')
+    username = (item.get('login') or {}).get('username') or ''
+    uris = ', '.join(u.get('uri', '') for u in (item.get('login') or {}).get('uris') or [])
+    return f"{name} | {username} | {uris}"
+
+
+def fill_with_jseval(username: str, password: str) -> None:
+    # Escape for JavaScript string
+    def js_escape(s: str) -> str:
+        return (s.replace('\\', '\\\\')
+                 .replace("'", "\\'")
+                 .replace('"', '\\"')
+                 .replace('\n', '\\n')
+                 .replace('\r', '\\r'))
+
+    u = js_escape(username)
+    p = js_escape(password)
+
+    js = f"""
+    (function() {{
+        var inputs = Array.from(document.querySelectorAll('input:not([type=hidden])'));
+        var filledUser = false, filledPass = false;
+        for (var i = 0; i < inputs.length; i++) {{
+            var el = inputs[i];
+            if (!filledUser && (el.type === 'text' || el.type === 'email' || el.type === 'tel' || el.autocomplete === 'username')) {{
+                el.focus();
+                el.value = '{u}';
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                filledUser = true;
+            }} else if (!filledPass && el.type === 'password') {{
+                el.focus();
+                el.value = '{p}';
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                filledPass = true;
+            }}
+            if (filledUser && filledPass) break;
+        }}
+    }})();
+    """
+    qute_command(f'jseval -q {js.replace(chr(10), " ")}')
+
+
+def fill_with_fake_key(username: str, password: str, insert_mode: bool) -> None:
+    def fake_key_raw(text: str) -> None:
+        for char in text:
+            seq = '" "' if char == ' ' else f'\\{char}'
+            qute_command(f'fake-key {seq}')
+
+    fake_key_raw(username)
+    qute_command('fake-key <Tab>')
+    fake_key_raw(password)
+    if insert_mode:
+        qute_command('mode-enter insert')
+
+
+def handle_fill(args, session_key: str) -> int:
+    items = list_items_for_url(session_key, args.url, args.io_encoding)
+    if not items:
+        message("No matching Bitwarden items found")
+        return ExitCodes.NO_PASS_CANDIDATES
+
+    selected_item = None
+    if len(items) == 1 and args.auto_fill_single:
+        selected_item = items[0]
+    else:
+        choices = [format_item(it) for it in items]
+        choice = dmenu(choices, args.dmenu_invocation, args.io_encoding)
+        if not choice:
+            return ExitCodes.SUCCESS
+        for it in items:
+            if format_item(it) == choice:
+                selected_item = it
+                break
+
+    if not selected_item:
+        return ExitCodes.FAILURE
+
+    login = selected_item.get('login') or {}
+    username = login.get('username') or ''
+    password = login.get('password') or ''
+
+    if args.username_only:
+        password = ''
+    elif args.password_only:
+        username = ''
+
+    if args.fake_key:
+        fill_with_fake_key(username, password, args.insert_mode)
+    else:
+        fill_with_jseval(username, password)
+        if args.insert_mode:
+            qute_command('mode-enter insert')
+
+    if args.totp and not args.password_only and not args.username_only:
+        try:
+            totp = bw('get', 'totp', selected_item['id'], session_key=session_key, encoding=args.io_encoding).strip()
+            if totp:
+                # Prefer clipboard if pyperclip available, else just message
+                try:
+                    import pyperclip
+                    pyperclip.copy(totp)
+                    message("TOTP copied to clipboard")
+                except ImportError:
+                    message(f"TOTP: {totp}")
+        except Exception:
+            pass
+
+    message(f"Filled: {selected_item.get('name')}")
+    return ExitCodes.SUCCESS
+
+
+def handle_add_uri(args, session_key: str) -> int:
+    # List all login items for selection
+    raw = bw('list', 'items', session_key=session_key, encoding=args.io_encoding)
+    all_items = [it for it in json.loads(raw or '[]') if it.get('type') == 1]
+    if not all_items:
+        message("No login items found")
+        return ExitCodes.NO_PASS_CANDIDATES
+
+    choices = [format_item(it) for it in all_items]
+    choice = dmenu(choices, args.dmenu_invocation, args.io_encoding)
+    if not choice:
+        return ExitCodes.SUCCESS
+
+    selected = next((it for it in all_items if format_item(it) == choice), None)
+    if not selected:
+        return ExitCodes.FAILURE
+
+    # Get full item and add URI
+    full = json.loads(bw('get', 'item', selected['id'], session_key=session_key, encoding=args.io_encoding))
+    uris = (full.get('login') or {}).get('uris') or []
+    current_url = args.url
+    # Normalize a bit
+    parsed = urllib.parse.urlparse(current_url)
+    clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip('/')
+
+    if any(u.get('uri', '').rstrip('/') == clean_url for u in uris):
+        message("URI already present")
+        return ExitCodes.SUCCESS
+
+    uris.append({"uri": clean_url, "match": None})
+    full.setdefault('login', {})['uris'] = uris
+
+    encoded = subprocess.check_output(
+        ['bw', 'encode'],
+        input=json.dumps(full).encode(),
+    ).decode().strip()
+
+    bw('edit', 'item', selected['id'], encoded, session_key=session_key, encoding=args.io_encoding)
+    message(f"Added URI to: {selected.get('name')}")
+    return ExitCodes.SUCCESS
+
+
+def prompt(prompt_text: str, invocation: str, encoding: str, password: bool = False) -> str:
+    inv = invocation
+    if '-p ' in inv:
+        inv = re.sub(r'-p\s+\S+', f'-p "{prompt_text}"', inv)
+    else:
+        inv = f'{inv} -p "{prompt_text}"'
+    if password:
+        inv += ' -password -lines 0'
+    process = subprocess.run(
+        shlex.split(inv),
+        input=b'',
+        stdout=subprocess.PIPE,
+    )
+    return process.stdout.decode(encoding).strip()
+
+
+def handle_create(args, session_key: str) -> int:
+    name = prompt("Item name", args.dmenu_invocation, args.io_encoding)
+    if not name:
+        return ExitCodes.SUCCESS
+
+    username = prompt("Username", args.dmenu_invocation, args.io_encoding)
+    password = prompt("Password", args.dmenu_invocation, args.io_encoding, password=True)
+
+    if not username or not password:
+        message("Username and password required")
+        return ExitCodes.FAILURE
+
+    parsed = urllib.parse.urlparse(args.url)
+    clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip('/')
+
+    template = json.loads(bw('get', 'template', 'item', session_key=session_key, encoding=args.io_encoding))
+    template['name'] = name
+    template['type'] = 1
+    template['login'] = {
+        "username": username,
+        "password": password,
+        "uris": [{"uri": clean_url, "match": None}],
+        "totp": None,
+    }
+
+    encoded = subprocess.check_output(
+        ['bw', 'encode'],
+        input=json.dumps(template).encode(),
+    ).decode().strip()
+
+    bw('create', 'item', encoded, session_key=session_key, encoding=args.io_encoding)
+    message(f"Created item: {name}")
+    return ExitCodes.SUCCESS
+
+
+def main() -> int:
+    args = argument_parser.parse_args()
+    if not args.url:
+        argument_parser.print_help()
+        return ExitCodes.FAILURE
+
+    try:
+        session_key = get_session_key(args.auto_lock, args.password_prompt_invocation)
+    except Exception as e:
+        message(f"Failed to unlock: {e}")
+        return ExitCodes.FAILURE
+
+    try:
+        if args.add_uri:
+            return handle_add_uri(args, session_key)
+        elif args.create:
+            return handle_create(args, session_key)
+        else:
+            return handle_fill(args, session_key)
+    except Exception as e:
+        message(f"Error: {e}")
+        stderr(str(e))
+        return ExitCodes.FAILURE
+
+
+if __name__ == '__main__':
+    sys.exit(main())
