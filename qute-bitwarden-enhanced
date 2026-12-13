@@ -321,9 +321,19 @@ def deliver_totp(args, session_key: str, item_id: str, required: bool) -> bool:
     try:
         import pyperclip
         pyperclip.copy(totp)
-        message("TOTP copied to clipboard")
+    except ImportError:
+        # No clipboard library. Showing the code is the only delivery, and only
+        # when this command is TOTP-only. A following "Filled:" message would
+        # leave the code in history without leaving it on screen.
+        if required:
+            message(f"TOTP: {totp}")
+            return True
+        return False
     except Exception:
-        message(f"TOTP: {totp}")
+        if required:
+            message("Could not copy TOTP")
+        return False
+    message("TOTP copied to clipboard")
     return True
 
 
