@@ -25,7 +25,7 @@ imports = [ inputs.qute-bitwarden-enhanced.homeManagerModules.default ];
 programs.qute-bitwarden-enhanced.enable = true;
 ```
 
-`home-manager switch` installs the userscript and the bindings below. The package supplies `bw`, `rofi`, `keyctl`, Python, `tldextract`, and `pyperclip`, so those do not need separate packages. Home Manager's qutebrowser program is turned on unless that option is already set. Set `programs.qute-bitwarden-enhanced.keyBindings = false` to skip the bindings.
+`home-manager switch` installs the userscript, puts `bw` on your PATH, and adds the bindings below. The userscript wrapper supplies `rofi`, `keyctl`, Python, `tldextract`, and `pyperclip`. Home Manager's qutebrowser program is turned on unless that option is already set. Set `programs.qute-bitwarden-enhanced.keyBindings = false` to skip the bindings.
 
 Log in once in a terminal:
 
@@ -42,7 +42,7 @@ mkdir -p ~/.config/qutebrowser/userscripts
 ln -sfn "$(command -v qute-bitwarden-enhanced)" ~/.config/qutebrowser/userscripts/qute-bitwarden-enhanced
 ```
 
-Add the bindings below to `~/.config/qutebrowser/config.py`, then `bw login` and `bw unlock`.
+That install also puts `bw` on your PATH. Add the bindings below to `~/.config/qutebrowser/config.py`, then `bw login` and `bw unlock`.
 
 ### Other Linux
 

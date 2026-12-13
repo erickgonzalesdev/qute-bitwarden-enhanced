@@ -31,6 +31,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # The userscript finds bw via its wrapper. Login is interactive and runs
+    # in the user's shell, so bw itself has to be on PATH. The same nixpkgs
+    # derivation dedupes if it is already in home.packages.
+    home.packages = [ pkgs.bitwarden-cli ];
+
     xdg.configFile."qutebrowser/userscripts/qute-bitwarden-enhanced".source = lib.getExe cfg.package;
 
     # qutebrowser writes its config only when this module is on. mkDefault
