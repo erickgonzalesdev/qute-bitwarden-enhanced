@@ -283,6 +283,11 @@ def handle_fill(args, session_key: str) -> int:
     username = login.get('username') or ''
     password = login.get('password') or ''
 
+    if args.totp_only:
+        if not deliver_totp(args, session_key, selected_item['id'], required=True):
+            return ExitCodes.FAILURE
+        return ExitCodes.SUCCESS
+
     if args.username_only:
         password = ''
     elif args.password_only:
@@ -296,21 +301,30 @@ def handle_fill(args, session_key: str) -> int:
             qute_command('mode-enter insert')
 
     if args.totp and not args.password_only and not args.username_only:
-        try:
-            totp = bw('get', 'totp', selected_item['id'], session_key=session_key, encoding=args.io_encoding).strip()
-            if totp:
-                # Prefer clipboard if pyperclip available, else just message
-                try:
-                    import pyperclip
-                    pyperclip.copy(totp)
-                    message("TOTP copied to clipboard")
-                except ImportError:
-                    message(f"TOTP: {totp}")
-        except Exception:
-            pass
+        deliver_totp(args, session_key, selected_item['id'], required=False)
 
     message(f"Filled: {selected_item.get('name')}")
     return ExitCodes.SUCCESS
+
+
+def deliver_totp(args, session_key: str, item_id: str, required: bool) -> bool:
+    try:
+        totp = bw('get', 'totp', item_id, session_key=session_key, encoding=args.io_encoding).strip()
+    except Exception as e:
+        if required:
+            message(f"No TOTP: {e}")
+        return False
+    if not totp:
+        if required:
+            message("No TOTP for this item")
+        return False
+    try:
+        import pyperclip
+        pyperclip.copy(totp)
+        message("TOTP copied to clipboard")
+    except Exception:
+        message(f"TOTP: {totp}")
+    return True
 
 
 def handle_add_uri(args, session_key: str) -> int:
