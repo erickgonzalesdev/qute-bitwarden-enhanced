@@ -130,7 +130,7 @@ def link_user_keyring() -> None:
     run_keyctl('link', '@u', '@s')
 
 
-def cached_session() -> str | None:
+def cached_session(auto_lock: int) -> str | None:
     found = run_keyctl('request', 'user', 'bw_session')
     key_id = found.stdout.decode().strip()
     if found.returncode != 0 or not key_id:
@@ -139,7 +139,14 @@ def cached_session() -> str | None:
     if piped.returncode != 0:
         return None
     session = piped.stdout.decode().strip()
-    return session or None
+    if not session:
+        return None
+    # Restart the auto-lock window from this use. A key saved before it was
+    # readable never received a timeout, and keyctl measures timeout from the
+    # moment it is set.
+    if auto_lock > 0:
+        run_keyctl('timeout', key_id, str(auto_lock))
+    return session
 
 
 def cache_session(session: str, auto_lock: int) -> None:
@@ -148,9 +155,7 @@ def cache_session(session: str, auto_lock: int) -> None:
         key_id = added.stdout.decode().strip()
         if added.returncode != 0 or not key_id:
             continue
-        if auto_lock > 0:
-            run_keyctl('timeout', key_id, str(auto_lock))
-        if cached_session():
+        if cached_session(auto_lock):
             return
 
 
@@ -160,7 +165,7 @@ def get_session_key(auto_lock: int, password_prompt_invocation: str) -> str:
         run_keyctl('purge', 'user', 'bw_session')
         return ask_password(password_prompt_invocation)
 
-    session = cached_session()
+    session = cached_session(auto_lock)
     if session:
         return session
 
