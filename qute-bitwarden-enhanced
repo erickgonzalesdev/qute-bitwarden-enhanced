@@ -114,35 +114,61 @@ def ask_password(password_prompt_invocation: str) -> str:
     ).strip()
 
 
-def get_session_key(auto_lock: int, password_prompt_invocation: str) -> str:
-    if auto_lock == 0:
-        subprocess.call(['keyctl', 'purge', 'user', 'bw_session'],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return ask_password(password_prompt_invocation)
-
-    process = subprocess.run(
-        ['keyctl', 'request', 'user', 'bw_session'],
-        text=True,
+def run_keyctl(*args: str, payload: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ['keyctl', *args],
+        input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
-    key_id = process.stdout.strip()
-    if process.returncode > 0 or not key_id:
-        session = ask_password(password_prompt_invocation)
-        if not session:
-            raise Exception('Could not unlock vault')
-        key_id = subprocess.check_output(
-            ['keyctl', 'add', 'user', 'bw_session', session, '@u'],
-            text=True,
-        ).strip()
 
-    if auto_lock > 0:
-        subprocess.call(['keyctl', 'timeout', key_id, str(auto_lock)],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return subprocess.check_output(
-        ['keyctl', 'pipe', key_id],
-        text=True,
-    ).strip()
+
+def link_user_keyring() -> None:
+    # A key stored in @u is not readable unless the user keyring is linked
+    # into the session keyring. `keyctl add` still returns an id, then
+    # `keyctl pipe` exits 1 because the user permission is view-only.
+    run_keyctl('link', '@u', '@s')
+
+
+def cached_session() -> str | None:
+    found = run_keyctl('request', 'user', 'bw_session')
+    key_id = found.stdout.decode().strip()
+    if found.returncode != 0 or not key_id:
+        return None
+    piped = run_keyctl('pipe', key_id)
+    if piped.returncode != 0:
+        return None
+    session = piped.stdout.decode().strip()
+    return session or None
+
+
+def cache_session(session: str, auto_lock: int) -> None:
+    for ring in ('@u', '@s'):
+        added = run_keyctl('padd', 'user', 'bw_session', ring, payload=session.encode())
+        key_id = added.stdout.decode().strip()
+        if added.returncode != 0 or not key_id:
+            continue
+        if auto_lock > 0:
+            run_keyctl('timeout', key_id, str(auto_lock))
+        if cached_session():
+            return
+
+
+def get_session_key(auto_lock: int, password_prompt_invocation: str) -> str:
+    link_user_keyring()
+    if auto_lock == 0:
+        run_keyctl('purge', 'user', 'bw_session')
+        return ask_password(password_prompt_invocation)
+
+    session = cached_session()
+    if session:
+        return session
+
+    session = ask_password(password_prompt_invocation)
+    if not session:
+        raise Exception('Could not unlock vault')
+    cache_session(session, auto_lock)
+    return session
 
 
 def bw(*args, session_key: str, encoding: str = 'UTF-8') -> str:
